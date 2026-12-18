@@ -68,11 +68,11 @@ http
       }
       // Any ?t= value counts as a valid token here: returns a setter call with age 44.
       if (req.url === "/prep-prefill") {
-        if (!body.t) return send(res, 200, { ok: false, reason: "no_token" });
+        if (!body.t && !body.s) return send(res, 200, { ok: false, reason: "no_token" });
         // Token scenarios (2026-12-18): slow<ms>-x answers late; fail<n>-x returns 503 for the
         // first n tries; soft<n>-x returns reason "error" for the first n; hang<n>-x never
         // answers the first n; expired-x is expired. Anything else answers at once.
-        const t = String(body.t);
+        const t = String(body.t || body.s);
         const n = (prefillTries.get(t) || 0) + 1;
         prefillTries.set(t, n);
         const m = /^(slow|fail|soft|hang)(\d+)-/.exec(t);
