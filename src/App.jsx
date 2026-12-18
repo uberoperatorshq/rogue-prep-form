@@ -294,6 +294,9 @@ const RESULTS_URL = import.meta.env.VITE_RESULTS_URL || "https://uberops.app.n8n
 // sent, only the step, the page-load id and the booking token (n8n reads the contact from it).
 // Demo previews only (never set in production): a fixed pre-fill reply so a reviewer sees the
 // setter numbers, age and call card without any live lookup.
+// Each try waits 12s; pauses between tries in ms. Five tries, about 1.5 minutes at the very most.
+const PREFILL_TRY_MS = 12000;
+const PREFILL_GAPS_MS = [2000, 5000, 10000, 20000];
 const DEMO_PREFILL = import.meta.env.VITE_DEMO_PREFILL || "";
 const TRACK_URL = import.meta.env.VITE_TRACK_URL || "https://uberops.app.n8n.cloud/webhook/prep-track";
 const STEP_EVENTS = ["opened", "income", "credit_debt", "assets_monthly", "you_and_money", "submitted"];
@@ -1304,6 +1307,9 @@ export default function RoguePrepForm() {
     submittedAt: null,
     values: {},
     age: null,
+    skipped: [],
+    tries: 0,
+    ms: null,
   });
   // Age from a results link (setter age saved at submit). Never asked on the form.
   const [savedAge, setSavedAge] = useState(null);
@@ -1313,56 +1319,113 @@ export default function RoguePrepForm() {
   const [trainingStart, setTrainingStart] = useState(null);
   const [openBreakout, setOpenBreakout] = useState(null);
 
+  // What is in the pre-filled boxes right now, readable when a late reply lands.
+  const boxes = useRef({});
+  useEffect(() => {
+    boxes.current = {
+      age: ageValue, annualHouseholdIncome, creditScore, creditCardDebt, personalLoanDebt,
+      retirement401k, homeEquity, savings, state: stateValue,
+    };
+  });
+
+  // Keeps trying in the background (2026-12-18): one 4s try left about half the forms blank.
+  // The prospect can type the whole time. A late reply only fills empty boxes, and never the
+  // box the cursor is in, so it can't mix with what they are typing.
   useEffect(() => {
     if (!paramToken) return;
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
-    const fill = (setter, v) => {
-      if (v === undefined || v === null) return;
-      setter((cur) => (isBlankString(cur) ? String(v) : cur));
-    };
-    (DEMO_PREFILL
-      ? Promise.resolve(JSON.parse(DEMO_PREFILL))
-      : fetch(PREFILL_URL, {
+    let stopped = false;
+    let controller = null;
+    let wake = null;
+    const startedAt = Date.now();
+
+    const lookup = async () => {
+      if (DEMO_PREFILL) return JSON.parse(DEMO_PREFILL);
+      controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), PREFILL_TRY_MS);
+      try {
+        const r = await fetch(PREFILL_URL, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ t: paramToken }),
           signal: controller.signal,
-        }).then((r) => r.json())
-    )
-      .then((j) => {
-        // The call time comes back on every valid-token reply, even with no setter numbers.
-        if (j && j.callAt) setCallTime({ at: String(j.callAt), end: j.callEnd ? String(j.callEnd) : "" });
-        if (!j || !j.ok || !j.values) {
-          setPrefill((p) => ({ ...p, reason: (j && j.reason) || "error" }));
+        });
+        if (!r.ok) throw new Error("pre-fill HTTP " + r.status);
+        return await r.json();
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    };
+
+    const apply = (j, tries) => {
+      const ms = Date.now() - startedAt;
+      if (!j || !j.ok || !j.values) {
+        setPrefill((p) => ({ ...p, reason: (j && j.reason) || "error", tries, ms }));
+        return;
+      }
+      const v = j.values;
+      const skipped = [];
+      const active = document.activeElement;
+      const typingIn = active && active.getAttribute ? active.getAttribute("data-prefill") : null;
+      const fill = (field, setter, value) => {
+        if (value === undefined || value === null) return;
+        const now = boxes.current[field];
+        if (typingIn === field || (!isBlankString(now) && String(now) !== String(value))) {
+          skipped.push(field);
           return;
         }
-        const v = j.values;
-        fill(setAnnualHouseholdIncome, v.annualHouseholdIncome);
-        fill(setCreditScore, v.creditScore);
-        fill(setCreditCardDebt, v.creditCardDebt);
-        fill(setPersonalLoanDebt, v.personalLoanDebt);
-        fill(setRetirement401k, v.retirement401k);
-        fill(setHomeEquity, v.homeEquity);
-        fill(setSavings, v.savings);
-        if (typeof v.state === "string" && US_STATES.includes(v.state)) fill(setStateValue, v.state);
-        setPrefill({
-          status: "filled",
-          reason: "",
-          setter: j.setter || "",
-          submittedAt: j.submittedAt || null,
-          values: v,
-          age: Number.isInteger(j.age) ? j.age : null,
-        });
-        if (Number.isInteger(j.age)) fill(setAgeValue, j.age);
-      })
-      .catch((err) => {
-        setPrefill((p) => ({ ...p, reason: err && err.name === "AbortError" ? "timeout" : "error" }));
-      })
-      .finally(() => clearTimeout(timeoutId));
+        setter((cur) => (isBlankString(cur) ? String(value) : cur));
+      };
+      fill("annualHouseholdIncome", setAnnualHouseholdIncome, v.annualHouseholdIncome);
+      fill("creditScore", setCreditScore, v.creditScore);
+      fill("creditCardDebt", setCreditCardDebt, v.creditCardDebt);
+      fill("personalLoanDebt", setPersonalLoanDebt, v.personalLoanDebt);
+      fill("retirement401k", setRetirement401k, v.retirement401k);
+      fill("homeEquity", setHomeEquity, v.homeEquity);
+      fill("savings", setSavings, v.savings);
+      if (typeof v.state === "string" && US_STATES.includes(v.state)) fill("state", setStateValue, v.state);
+      if (Number.isInteger(j.age)) fill("age", setAgeValue, j.age);
+      setPrefill({
+        status: "filled",
+        reason: "",
+        setter: j.setter || "",
+        submittedAt: j.submittedAt || null,
+        values: v,
+        age: Number.isInteger(j.age) ? j.age : null,
+        skipped,
+        tries,
+        ms,
+      });
+    };
+
+    (async () => {
+      let reason = "error";
+      const total = PREFILL_GAPS_MS.length + 1;
+      for (let n = 1; n <= total; n++) {
+        try {
+          const j = await lookup();
+          if (stopped) return;
+          // The call time comes back on every valid-token reply, even with no setter numbers.
+          if (j && j.callAt) setCallTime({ at: String(j.callAt), end: j.callEnd ? String(j.callEnd) : "" });
+          // "error" = the lookup itself failed on our side, so try again. Any other answer is final.
+          if (!j || (!j.ok && (!j.reason || j.reason === "error"))) throw new Error("lookup error");
+          apply(j, n);
+          return;
+        } catch (err) {
+          if (stopped) return;
+          reason = err && err.name === "AbortError" ? "timeout" : "error";
+        }
+        if (n < total) {
+          await new Promise((done) => { wake = setTimeout(done, PREFILL_GAPS_MS[n - 1]); });
+          if (stopped) return;
+        }
+      }
+      setPrefill((p) => ({ ...p, reason, tries: total, ms: Date.now() - startedAt }));
+    })();
+
     return () => {
-      clearTimeout(timeoutId);
-      controller.abort();
+      stopped = true;
+      clearTimeout(wake);
+      if (controller) controller.abort();
     };
   }, [paramToken]);
 
@@ -1459,7 +1522,7 @@ export default function RoguePrepForm() {
   }, [step]);
 
   function PrefillHint({ field }) {
-    if (prefill.status !== "filled" || !(field in prefill.values)) return null;
+    if (prefill.status !== "filled" || !(field in prefill.values) || prefill.skipped.includes(field)) return null;
     const who = prefill.setter ? `your call with ${prefill.setter}` : "your call with our team";
     return <div style={styles.prefillHint}>From {who}. Change it if it&apos;s off.</div>;
   }
@@ -1600,6 +1663,9 @@ export default function RoguePrepForm() {
         setter: prefill.setter,
         submittedAt: prefill.submittedAt,
         values: prefill.values,
+        // How long the lookup took, to check the retry is doing its job.
+        tries: prefill.tries,
+        ms: prefill.ms,
       },
       submittedAt: new Date().toISOString(),
     };
@@ -1919,6 +1985,7 @@ export default function RoguePrepForm() {
               <div style={styles.helper}>For our records.</div>
               <select
                 style={styles.select}
+                data-prefill="state"
                 value={stateValue}
                 onChange={(e) => setStateValue(e.target.value)}
               >
@@ -2012,6 +2079,7 @@ export default function RoguePrepForm() {
                 type="number"
                 onWheel={(e) => e.currentTarget.blur()}
                 inputMode="numeric"
+                data-prefill="age"
                 value={ageValue}
                 onChange={(e) => setAgeValue(e.target.value)}
               />
@@ -2037,6 +2105,7 @@ export default function RoguePrepForm() {
                 type="number"
                 onWheel={(e) => e.currentTarget.blur()}
                 inputMode="decimal"
+                data-prefill="annualHouseholdIncome"
                 value={annualHouseholdIncome}
                 onChange={(e) => setAnnualHouseholdIncome(e.target.value)}
               />
@@ -2070,6 +2139,7 @@ export default function RoguePrepForm() {
                 type="number"
                 onWheel={(e) => e.currentTarget.blur()}
                 inputMode="numeric"
+                data-prefill="creditScore"
                 value={creditScore}
                 onChange={(e) => setCreditScore(e.target.value)}
               />
@@ -2091,6 +2161,7 @@ export default function RoguePrepForm() {
                 type="number"
                 onWheel={(e) => e.currentTarget.blur()}
                 inputMode="decimal"
+                data-prefill="creditCardDebt"
                 value={creditCardDebt}
                 onChange={(e) => setCreditCardDebt(e.target.value)}
               />
@@ -2166,6 +2237,7 @@ export default function RoguePrepForm() {
                 type="number"
                 onWheel={(e) => e.currentTarget.blur()}
                 inputMode="decimal"
+                data-prefill="personalLoanDebt"
                 value={personalLoanDebt}
                 onChange={(e) => setPersonalLoanDebt(e.target.value)}
               />
@@ -2238,6 +2310,7 @@ export default function RoguePrepForm() {
                   type="number"
                   onWheel={(e) => e.currentTarget.blur()}
                   inputMode="decimal"
+                  data-prefill="savings"
                   value={savings}
                   onChange={(e) => setSavings(e.target.value)}
                 />
@@ -2259,6 +2332,7 @@ export default function RoguePrepForm() {
                   type="number"
                   onWheel={(e) => e.currentTarget.blur()}
                   inputMode="decimal"
+                  data-prefill="retirement401k"
                   value={retirement401k}
                   onChange={(e) => setRetirement401k(e.target.value)}
                 />
@@ -2280,6 +2354,7 @@ export default function RoguePrepForm() {
                   type="number"
                   onWheel={(e) => e.currentTarget.blur()}
                   inputMode="decimal"
+                  data-prefill="homeEquity"
                   value={homeEquity}
                   onChange={(e) => setHomeEquity(e.target.value)}
                 />

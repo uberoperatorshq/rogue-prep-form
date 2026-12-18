@@ -10,6 +10,7 @@ import http from "node:http";
 const PORT = Number(process.env.PORT || 8787);
 const saved = new Map();
 const steps = [];
+const prefillTries = new Map();
 
 function send(res, code, body) {
   res.writeHead(code, {
@@ -68,10 +69,26 @@ http
       // Any ?t= value counts as a valid token here: returns a setter call with age 44.
       if (req.url === "/prep-prefill") {
         if (!body.t) return send(res, 200, { ok: false, reason: "no_token" });
-        return send(res, 200, {
+        // Token scenarios (2026-12-18): slow<ms>-x answers late; fail<n>-x returns 503 for the
+        // first n tries; soft<n>-x returns reason "error" for the first n; hang<n>-x never
+        // answers the first n; expired-x is expired. Anything else answers at once.
+        const t = String(body.t);
+        const n = (prefillTries.get(t) || 0) + 1;
+        prefillTries.set(t, n);
+        const m = /^(slow|fail|soft|hang)(\d+)-/.exec(t);
+        const num = m ? Number(m[2]) : 0;
+        console.log("prep-prefill", t, "try", n);
+        if (t.startsWith("expired-")) return send(res, 200, { ok: false, reason: "expired" });
+        if (m && m[1] === "hang" && n <= num) return;
+        if (m && m[1] === "fail" && n <= num) return send(res, 503, { message: "down" });
+        if (m && m[1] === "soft" && n <= num) return send(res, 200, { ok: false, reason: "error" });
+        return setTimeout(() => send(res, 200, {
           ok: true, setter: "Andy", submittedAt: new Date().toISOString(), age: 44,
-          values: { annualHouseholdIncome: 120000, retirement401k: 90000, state: "Texas" },
-        });
+          values: {
+            annualHouseholdIncome: 120000, creditScore: 701, creditCardDebt: 15000, personalLoanDebt: 4000,
+            retirement401k: 90000, homeEquity: 50000, savings: 8000, state: "Texas",
+          },
+        }), m && m[1] === "slow" ? num : 0);
       }
       send(res, 404, { ok: false });
     });
