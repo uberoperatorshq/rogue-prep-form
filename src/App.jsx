@@ -1188,10 +1188,14 @@ export default function RoguePrepForm() {
   const paramEmail = (params.get("email") || "").trim();
   const paramCloser = (params.get("closer") || "").trim();
   const paramToken = (params.get("t") || "").trim();
+  // Personal link a setter copies from the setter tool (2026-12-18): the random id of that
+  // setter form. Only used when there is no booking token.
+  const paramSetter = (params.get("s") || "").trim();
+  const prefillKey = paramToken || paramSetter;
   const paramResults = (params.get("r") || "").trim();
   // Draft answers (2026-11-15): kept in this tab's sessionStorage until submit, so a reload
   // (or an in-app browser dropping the tab) doesn't wipe them. Keyed by booking token.
-  const draftKey = "rogue-prep-draft:" + (paramToken || paramEmail.toLowerCase() || "anon");
+  const draftKey = "rogue-prep-draft:" + (prefillKey || paramEmail.toLowerCase() || "anon");
   const [draft] = useState(() => {
     try {
       const raw = window.sessionStorage.getItem(draftKey);
@@ -1302,7 +1306,7 @@ export default function RoguePrepForm() {
   // on submit so n8n can show the closer what changed.
   const [prefill, setPrefill] = useState({
     status: "none",
-    reason: paramToken ? "pending" : "no_token",
+    reason: prefillKey ? "pending" : "no_token",
     setter: "",
     submittedAt: null,
     values: {},
@@ -1332,7 +1336,7 @@ export default function RoguePrepForm() {
   // The prospect can type the whole time. A late reply only fills empty boxes, and never the
   // box the cursor is in, so it can't mix with what they are typing.
   useEffect(() => {
-    if (!paramToken) return;
+    if (!prefillKey) return;
     let stopped = false;
     let controller = null;
     let wake = null;
@@ -1346,7 +1350,7 @@ export default function RoguePrepForm() {
         const r = await fetch(PREFILL_URL, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ t: paramToken }),
+          body: JSON.stringify(paramToken ? { t: paramToken } : { s: paramSetter }),
           signal: controller.signal,
         });
         if (!r.ok) throw new Error("pre-fill HTTP " + r.status);
@@ -1427,7 +1431,7 @@ export default function RoguePrepForm() {
       clearTimeout(wake);
       if (controller) controller.abort();
     };
-  }, [paramToken]);
+  }, [prefillKey, paramToken, paramSetter]);
 
   // ---------------- Results link (?view=complete&r=<id>) ----------------
   // Loads the saved answers so the snapshot shows again on any device. Bad, expired or
